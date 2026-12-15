@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+# openwebui-scrub: erase every trace of deleted Open WebUI conversations.
+#
+# Open WebUI's chat deletion removes the chat/message rows but leaves:
+#   1. `file` rows + their disk files (generated images carry the full
+#      image-generation prompt in file.meta),
+#   2. deleted-row bytes recoverable inside webui.db / webui.db-wal
+#      (SQLite keeps freed pages until VACUUM; WAL until checkpoint).
+#
+# This script (safe to run while the app is live):
+#   - scans every remaining reference to file ids (chat JSONs, chat_message,
+#     chat_file, channel_file, knowledge_file, note, model, feedback, config)
+#     so Knowledge uploads and model-preset files are NEVER touched,
+#   - treats uploads newer than FILE_GRACE_SECONDS (default 3600) as live, so a
+#     file attached to a not-yet-saved chat is not deleted before it is sent,
+#   - PRAGMA secure_delete=ON, deletes unreferenced `file` rows and unlinks
+#     their disk files (uploads/ PNGs + orphaned <uuid>_scaled_* thumbnails),
+#   - drops chatidtag/feedback rows pointing at chats that no longer exist,
+#   - wal_checkpoint(TRUNCATE) + VACUUM so deleted chat/message bytes are
+#     physically erased from the database file.
+#
+# Exit 0 always (timer-friendly); prints a one-line summary of actions.
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+
+DATA_DIR = os.environ.get('DATA_DIR', os.path.expanduser('~/.open-webui'))
+DB = os.path.join(DATA_DIR, 'webui.db')
+UPLOADS = os.path.join(DATA_DIR, 'uploads')
+UUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+FILE_URL_RE = re.compile(r'/api/v1/files/(' + UUID_RE.pattern + r')')
+# A file is uploaded before the chat that references it exists. Do not treat a
+# fresh upload as orphaned until it has had time to be attached and saved.
+FILE_GRACE_SECONDS = int(os.environ.get('OPENWEBUI_SCRUB_FILE_GRACE_SECONDS', '3600'))
+
+# TEXT columns that may embed file ids as JSON/urls (table, column)
+SCAN_COLUMNS = [
+    ('chat', 'chat'),
+    ('chat_message', 'content'), ('chat_message', 'files'), ('chat_message', 'data'),
+    ('chat_message', 'meta'), ('chat_message', 'sources'),
+    ('message', 'content'), ('message', 'data'),
+    ('note', 'data'), ('note', 'meta'),
+    ('model', 'meta'),
+    ('feedback', 'data'), ('feedback', 'meta'), ('feedback', 'snapshot'),
+    ('config', 'data'),
+    ('prompt', 'content'),
+]
+LINK_TABLES = ['chat_file', 'channel_file', 'knowledge_file']
+
+removed_rows = removed_files = removed_scaled = dropped_tags = dropped_feedback = 0
+deferred_rows = deferred_uploads = 0
+freed_bytes = 0
+
+
+def table_exists(c, name):
+    return c.execute("select 1 from sqlite_master where type='table' and name=?", (name,)).fetchone() is not None
+
+
+def json_file_ids(text):
+    """file ids from any 'files' array inside a JSON document.
+
+    Handles both nested `{"files": [...]}` and the `chat_message.files` column,
+    which is itself a list of file descriptors. A descriptor may carry the id
+    in `id` and/or use the bare id as its `url`.
+    """
+    out = set()
+    try:
+        doc = json.loads(text)
+    except Exception:
+        return out
+
+    def add_descriptor(item):
+        if not isinstance(item, dict):
+            return
+        if item.get('type') in ('image', 'file') and isinstance(item.get('id'), str):
+            out.add(item['id'])
+        url = item.get('url')
+        if isinstance(url, str) and UUID_RE.fullmatch(url):
+            out.add(url)
+
+    def walk(v):
+        if isinstance(v, dict):
+            f = v.get('files')
+            if isinstance(f, list):
+                for item in f:
+                    add_descriptor(item)
+            add_descriptor(v)
+            for x in v.values():
+                walk(x)
+        elif isinstance(v, list):
+            for x in v:
+                add_descriptor(x)
+                walk(x)
+
+    walk(doc)
+    return out
+
+
+def main():
+    global removed_rows, removed_files, removed_scaled, dropped_tags, dropped_feedback, freed_bytes
+    global deferred_rows, deferred_uploads
+    c = sqlite3.connect(DB, timeout=30)
+    c.execute('PRAGMA busy_timeout=30000')
+    c.execute('PRAGMA secure_delete=ON')
+
+    referenced = set()
+    for table, col in SCAN_COLUMNS:
+        if not table_exists(c, table):
+            continue
+        try:
+            for (text,) in c.execute(f'select "{col}" from {table} where "{col}" is not null'):
+                s = text if isinstance(text, str) else str(text)
+                referenced |= set(FILE_URL_RE.findall(s))
+                if col in ('chat', 'files', 'data', 'meta'):
+                    referenced |= json_file_ids(s)
+        except sqlite3.OperationalError:
+            pass
+    for lt in LINK_TABLES:
+        if table_exists(c, lt):
+            try:
+                for (fid,) in c.execute(f'select file_id from {lt}'):
+                    referenced.add(fid)
+            except sqlite3.OperationalError:
+                pass
+
+    live_chats = {r[0] for r in c.execute('select id from chat')}
+    now = time.time()
+
+    # unreferenced file rows -> secure row delete + unlink disk file
+    victims = []
+    for fid, path, created_at in c.execute('select id, path, created_at from file').fetchall():
+        if fid in referenced:
+            continue
+        if created_at and now - created_at < FILE_GRACE_SECONDS:
+            deferred_rows += 1
+            continue
+        victims.append((fid, path))
+    for fid, path in victims:
+        c.execute('delete from file where id=?', (fid,))
+        removed_rows += 1
+        if path and os.path.isfile(path):
+            freed_bytes += os.path.getsize(path)
+            os.remove(path)
+            removed_files += 1
+
+    # orphaned uploads dir entries (raw + *_scaled_*) whose uuid is unreferenced
+    if os.path.isdir(UPLOADS):
+        for name in os.listdir(UPLOADS):
+            m = UUID_RE.match(name)
+            if m and m.group(0) not in referenced:
+                p = os.path.join(UPLOADS, name)
+                if os.path.isfile(p):
+                    try:
+                        if now - os.path.getmtime(p) < FILE_GRACE_SECONDS:
+                            deferred_uploads += 1
+                            continue
+                    except OSError:
+                        pass
+                    freed_bytes += os.path.getsize(p)
+                    os.remove(p)
+                    if '_scaled_' in name:
+                        removed_scaled += 1
+                    else:
+                        removed_files += 1
+
+    # tags pointing at deleted chats
+    if table_exists(c, 'chatidtag'):
+        dropped_tags = c.execute('delete from chatidtag where chat_id not in (select id from chat)').rowcount
+
+    # feedback rows referencing chats that no longer exist
+    if table_exists(c, 'feedback'):
+        for row_id, blob in c.execute(
+                "select id, coalesce(data,'') || coalesce(meta,'') || coalesce(snapshot,'') from feedback").fetchall():
+            ids = set(UUID_RE.findall(blob or ''))
+            if ids and not (ids & live_chats):
+                c.execute('delete from feedback where id=?', (row_id,))
+                dropped_feedback += 1
+
+    c.commit()
+
+    # physically erase: checkpoint WAL away, rewrite db without freed pages
+    c.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    c.execute('VACUUM')
+    c.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+    c.close()
+
+    print(f"openwebui-scrub: file rows removed={removed_rows}, disk files removed={removed_files} "
+          f"(scaled thumbs={removed_scaled}), tags dropped={dropped_tags}, feedback dropped={dropped_feedback}, "
+          f"deferred recent={deferred_rows} rows/{deferred_uploads} files, "
+          f"disk freed={freed_bytes / 1048576:.1f}MiB")
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as e:
+        print(f'openwebui-scrub: skipped ({e})', file=sys.stderr)
+        sys.exit(0)

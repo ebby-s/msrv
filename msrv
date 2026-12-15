@@ -1,0 +1,1278 @@
+#!/bin/bash
+# msrv - local model-server manager (llama.cpp family + other local engines).
+#
+# Every model/server combo is a declarative profile in msrv.d/<name>.conf.
+# Adding a model later = dropping in a new conf; the driver never changes.
+# A conf may set TTL=<seconds>: swap-config then emits `ttl:` on that model so
+# llama-swap unloads it after N s idle (used by the image engines to release
+# their GPU); confs without TTL stay resident (globalTTL 0).
+#
+#   msrv profiles                 list profiles + descriptions
+#   msrv status [profile]         state table, or detail for one profile
+#   msrv start <profile>          conflict pre-flight -> proxy -> launch ->
+#                                 health wait -> GPU placement assertion
+#   msrv stop <profile>           pidfile kill + conf STOP_PATTERN stray-kill net
+#   msrv serve <profile>          foreground launch (internal; used by start)
+#   msrv routes                   alias/port table (debug; see also swap-config)
+#   msrv swap-config              print llama-swap YAML generated from the confs
+#   msrv proxy start|stop|status  llama-swap router (private :18458, behind the
+#                                 usage-front recorder on :8455) + tailnet front
+#                                 + token front for the lab-box tunnel (:18460)
+#   msrv proxy unload             free the GPUs (router keeps serving; next request loads)
+#   msrv gpu status               per-card state (free / in use / BUSY held) + holders
+#   msrv gpu hold <gpu> [reason]  mark a card BUSY: no profile may use it, and any
+#                                 llama-swap model already on it is unloaded now
+#   msrv gpu release <gpu>        remove the hold (card becomes available again)
+#   msrv gpu toggle <gpu>         hold if free, release if currently held
+#                                 <gpu> = index (0), UUID/prefix, or name substring
+#                                 (env.conf aliases also work); state is persistent
+#                                 across router restarts and is enforced by gpu-pick
+#                                 and the generated per-model guard.
+#   msrv usage [days|all]         aggregate usage records: requests/hit/miss/out per user+model
+#
+# The llama-swap router (msrv proxy) is the normal way to serve models: it
+# auto-loads the profile matching the "model" field of any request on :8455
+# and swaps between them; msrv.d confs are the single source of truth it is
+# generated from. `msrv start/stop` remain for manual/debug launches with the
+# router stopped.
+#
+# Conflict policy is computed, not configured: a profile refuses to start while
+# another RUNNING profile shares any GPU with it (union of every conf's GPUS).
+# Env passthrough (MTP_NMAX, EXPERT_S, NO_VISION, ...) works because the server
+# process is spawned from this shell; each knob is documented in its conf.
+set -euo pipefail
+
+# Self-locating: scripts and confs travel together; binaries (llama-swap,
+# gpu-pick, the fronts) default to the same dir.
+MSRV_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# env.conf (gitignored, created from env.conf.example) carries THIS machine's
+# values: GPU UUIDs, model/repo dirs, tailscale name/IP, token path, ports,
+# tunnel tag/host names. Everything below honors `: "${VAR:=default}"`.
+[[ -f $MSRV_HOME/msrv.d/env.conf ]] && . "$MSRV_HOME/msrv.d/env.conf"
+: "${BIN_DIR:=$MSRV_HOME}"
+CONF_DIR=$MSRV_HOME/msrv.d
+MSRV=$MSRV_HOME/msrv
+LSWAP=$BIN_DIR/llama-swap
+LSWAP_CONF=${LSWAP_CONF:-$HOME/.config/llama-swap/config.yaml}
+PROXY_PID=/tmp/msrv-proxy.pid
+PROXY_FPID=/tmp/msrv-proxy-v6.pid
+PROXY_APID=/tmp/msrv-auth-front.pid
+PROXY_LOG=/tmp/msrv-proxy.log
+PROXY_FLOG=/tmp/msrv-proxy-v6.log
+PROXY_ALOG=/tmp/msrv-auth-front.log
+PROXY_PORT=${PROXY_PORT:-8455}
+# token-gated front for a SHARED machine reached by an SSH reverse tunnel
+# (env.conf names it: LAB_SSH_HOST / LAB_TAG / AUTH_TOKEN). Loopback-only; the
+# tailnet entrance stays unauthenticated because there the Tailscale ACL is
+# the boundary. See bin/auth-front.py.
+AUTH_FRONT_PORT=${AUTH_FRONT_PORT:-18460}
+AUTH_TOKEN=${AUTH_TOKEN:-$HOME/.config/llama-swap/tunnel.token}
+LAB_SSH_HOST=${LAB_SSH_HOST:-<lab-ssh-alias>}
+LAB_TAG=${LAB_TAG:-tunnel}
+# Tailscale addressing: auto-detected from tailscale0, overridable in env.conf.
+: "${TSIP:=$(ip -4 addr show tailscale0 2>/dev/null | grep -oE '100\.[0-9]+\.[0-9]+\.[0-9]+' | head -1)}"
+TAILNET_NAME=${TAILNET_NAME:-}
+
+# usage-front (bin/usage-front.py): llama-swap binds a PRIVATE loopback port and
+# the recorder owns every client entrance (:8455 loopback, tailnet v4+v6, plus a
+# dedicated loopback port so token-tunnel traffic is distinguishable from local
+# clients). It appends exactly one fsynced JSON line per inference request to
+#   $USAGE_DIR/usage-YYYYMMDD.jsonl = {"t":<epoch>,"u":<user>,"m":<model>,
+#     "hit":<cached>,"miss":<eval>,"out":<gen>,"dur":<s>,"pms":<ms>,"dms":<ms>,
+#     "pps":<prefill tok/s>,"dps":<decode tok/s>}
+# hit/miss/out always present; dur is front wall-clock (queue/swaps included);
+# pms/dms/pps/dps come straight from the engine's `timings` object and are
+# omitted when the engine doesn't emit one.
+# Request counts are line counts; image gens/aborts record zeros; no bodies, no
+# paths, no content. ~140 B/request: a fsync per line is negligible disk wear.
+LLS_PORT=${LLS_PORT:-18458}      # llama-swap router (private, clients never touch it)
+USAGE_KPORT=${USAGE_KPORT:-18459}  # loopback entrance reserved for the token front
+USAGE_PID=/tmp/msrv-usage.pid
+USAGE_LOG=/tmp/msrv-usage.log
+USAGE_DIR=${USAGE_DIR:-$HOME/.local/state/msrv-usage}
+
+# GPU hold/quarantine state. One file per held GPU UUID under $GPU_HOLD_DIR;
+# its first line records when/by whom/why. The hold is an operational latch, not
+# a process: gpu-pick treats held UUIDs as busy, every generated llama-swap cmd
+# runs `msrv gpu guard` first, and manual starts consult it in profile_hold_check.
+# It survives router restarts; release with `msrv gpu release <gpu>`.
+MSRV_STATE_DIR=${MSRV_STATE_DIR:-$HOME/.local/state/msrv}
+GPU_HOLD_DIR=${GPU_HOLD_DIR:-$MSRV_STATE_DIR/held}
+
+SRV=""
+
+die() { echo "msrv: $*" >&2; exit 1; }
+
+# run: the launch seam. Conf serve() ends with `run <bin> <args...>`; here that
+# execs the server, while profile_records overrides it to capture the argv.
+run() { exec "$@"; }
+
+pid_of() { cat -- "$1" 2>/dev/null || true; }
+
+# pid_and_descendants PID: the pid plus the whole transitive child tree,
+# space-separated (a wrapped engine owns the CUDA contexts, not the wrapper).
+pid_and_descendants() {
+  local out="" frontier=("$1") gen i c
+  i=0
+  while ((i < ${#frontier[@]})) && ((i < 200)); do
+    pid=${frontier[$((i++))]}
+    out+="$pid "
+    for c in $(pgrep -P "$pid" 2>/dev/null || true); do
+      frontier+=("$c")
+    done
+  done
+  printf '%s' "${out% }"
+}
+
+alive_pidfile() { local p; p=$(pid_of "$1"); [[ -n "$p" ]] && kill -0 "$p" 2>/dev/null; }
+
+profiles() {
+  local f b
+  for f in "$CONF_DIR"/*.conf; do
+    [[ -e "$f" ]] || return 0
+    b=$(basename "$f")
+    # the machine env matches *.conf but is not a profile
+    [[ $b == env.conf ]] && continue
+    printf '%s\n' "${b%.conf}"
+  done | sort
+}
+
+# conf_get <profile> <VAR>: read one value from a profile without polluting
+# this shell (subshell source). Arrays print one element per line.
+conf_get() {
+  (
+    set +eu
+    # shellcheck source=/dev/null
+    source "$CONF_DIR/$1.conf"
+    case $2 in
+      GPUS) printf '%s\n' "${GPUS[@]:-}" ;;
+      *)    printf '%s\n' "${!2:-}" ;;
+    esac
+  )
+}
+
+# ---------------------------------------------------------------------------
+# GPU holds ("mark a card busy")
+# ---------------------------------------------------------------------------
+
+# gpu_rows: one trimmed row per card:
+#   index<TAB>uuid<TAB>name<TAB>total MiB<TAB>used MiB<TAB>util%
+gpu_rows() {
+  local idx uuid name total used util
+  while IFS=',' read -r idx uuid name total used util; do
+    idx=${idx// /}; uuid=${uuid// /}; total=${total// /}; used=${used// /}; util=${util// /}
+    name=${name# }; name=${name% }
+    [[ -n $uuid ]] || continue
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$idx" "$uuid" "$name" "$total" "$used" "$util"
+  done < <(nvidia-smi --query-gpu=index,uuid,name,memory.total,memory.used,utilization.gpu \
+             --format=csv,noheader,nounits 2>/dev/null)
+}
+
+gpu_hold_file() { printf '%s/%s' "$GPU_HOLD_DIR" "$1"; }
+gpu_is_held()   { [[ -n ${1:-} && -f $(gpu_hold_file "$1") ]]; }
+
+# resolve_gpu SPEC -> exactly one "index<TAB>uuid<TAB>name" row.
+# Precedence: exact index (0/1/2), then UUID/prefix, then case-insensitive name
+# substring. Configured aliases map to env.conf's UUIDs; a partial name shared
+# by multiple cards is ambiguous on purpose.
+resolve_gpu() {
+  local spec=${1:-} idx uuid name total used util index_m=() uuid_m=() name_m=()
+  [[ -n $spec ]] || die "missing GPU selector (try: msrv gpu status)"
+  case ${spec,,} in
+    v100a) spec=${GPU_V100A:-$spec} ;;
+    v100b) spec=${GPU_V100B:-$spec} ;;
+  esac
+  while IFS=$'\t' read -r idx uuid name total used util; do
+    if [[ $spec =~ ^[0-9]+$ && $idx == "$spec" ]]; then
+      index_m+=("$idx"$'\t'"$uuid"$'\t'"$name")
+    elif [[ $spec == GPU-* && $uuid == "$spec"* ]]; then
+      uuid_m+=("$idx"$'\t'"$uuid"$'\t'"$name")
+    elif [[ ${name,,} == *"${spec,,}"* ]]; then
+      name_m+=("$idx"$'\t'"$uuid"$'\t'"$name")
+    fi
+  done < <(gpu_rows)
+  local -a m=()
+  if (( ${#index_m[@]} )); then m=("${index_m[@]}")
+  elif (( ${#uuid_m[@]} )); then m=("${uuid_m[@]}")
+  else m=("${name_m[@]}")
+  fi
+  if (( ${#m[@]} == 1 )); then printf '%s\n' "${m[0]}"; return 0; fi
+  if (( ${#m[@]} == 0 )); then die "no GPU matches '$spec' (try: msrv gpu status)"; fi
+  echo "msrv: '$spec' matches ${#m[@]} GPUs - be more specific:" >&2
+  printf '  %s\n' "${m[@]}" >&2
+  die "use an index, full UUID, or a unique name"
+}
+
+gpu_holder_pids() {
+  nvidia-smi --query-compute-apps=pid,gpu_uuid --format=csv,noheader 2>/dev/null \
+    | awk -F', ' -v u="$1" '$2 == u { gsub(/ /, "", $1); print $1 }'
+}
+
+gpu_holder_desc() {
+  local pid=$1 name mem
+  name=$(ps -o args= -p "$pid" 2>/dev/null | cut -c1-42 || true)
+  mem=$(nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader,nounits 2>/dev/null \
+        | awk -F', ' -v p="$pid" '$1 + 0 == p + 0 { gsub(/ /, "", $2); print $2 }')
+  printf '%s%s' "${name:-pid $pid}" "${mem:+ (${mem} MiB)}"
+}
+
+# holder_port PID: the backend's --port, walking up a few ancestors (a wrapper
+# such as the Strata python engine owns the CUDA context, not the inner server).
+holder_port() {
+  local pid=${1:-} i port
+  for ((i = 0; i < 6; i++)); do
+    [[ $pid =~ ^[0-9]+$ && -r /proc/$pid/cmdline ]] || return 0
+    port=$(tr '\0' '\n' <"/proc/$pid/cmdline" 2>/dev/null \
+           | awk 'p { print; exit } $0 == "--port" { p = 1 }')
+    if [[ -z $port ]]; then
+      port=$(tr '\0' '\n' <"/proc/$pid/cmdline" 2>/dev/null \
+             | sed -n 's/^--port=//p' | head -n1)
+    fi
+    [[ $port =~ ^[0-9]+$ ]] && { printf '%s' "$port"; return 0; }
+    pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+    [[ $pid =~ ^[0-9]+$ && $pid -gt 1 ]] || return 0
+  done
+}
+
+# evict_gpu UUID NAME: unload only the llama-swap models / msrv profiles that
+# actually hold UUID. Foreign processes (e.g. another user's vLLM container) are
+# never signalled; they only make the card busy for everyone else.
+evict_gpu() {
+  local uuid=$1 name=$2 pid port model rport hit remain i unloaded=0
+  local -a pids=() ports=()
+  mapfile -t pids < <(gpu_holder_pids "$uuid")
+  if (( ${#pids[@]} == 0 )); then
+    echo "no compute process is using GPU $name (nothing to evict)"
+    return 0
+  fi
+  for pid in "${pids[@]}"; do
+    port=$(holder_port "$pid")
+    [[ -n $port ]] && ports+=("$port")
+  done
+
+  # Router-owned backends: holder port -> /running model -> POST unload.
+  if alive_pidfile "$PROXY_PID"; then
+    local running
+    running=$(curl -s -m 5 "http://127.0.0.1:$LLS_PORT/running" 2>/dev/null || true)
+    if [[ -n $running ]]; then
+      while IFS=$'\t' read -r model rport; do
+        [[ -n $model && -n $rport ]] || continue
+        hit=0
+        for port in ${ports[@]+"${ports[@]}"}; do
+          [[ $port == "$rport" ]] && hit=1
+        done
+        (( hit )) || continue
+        if curl -s -m 30 -X POST "http://127.0.0.1:$LLS_PORT/api/models/unload/$model" >/dev/null 2>&1; then
+          echo "unloaded router model '$model' (was on GPU $name, port $rport)"
+          unloaded=1
+        else
+          echo "WARNING: failed to unload router model '$model' on GPU $name" >&2
+        fi
+      done < <(printf '%s' "$running" | python3 -c '
+import json, re, sys
+try:
+    rows = json.load(sys.stdin).get("running", [])
+except Exception:
+    rows = []
+for r in rows:
+    p = str(r.get("proxy") or "")
+    port = p.rsplit(":", 1)[-1] if ":" in p else ""
+    if not port.isdigit():
+        m = re.search(r"--port[ =](\d+)", str(r.get("cmd") or ""))
+        port = m.group(1) if m else ""
+    if port:
+        print("%s\t%s" % (r.get("model", ""), port))
+')
+    fi
+  fi
+
+  # Manual/debug launches (proxy stopped): match a profile's process tree.
+  local pname ppidf ppids
+  for pname in $(profiles); do
+    ppidf=$(conf_get "$pname" PIDFILE)
+    alive_pidfile "$ppidf" || continue
+    ppids=$(pid_and_descendants "$(pid_of "$ppidf")")
+    for pid in "${pids[@]}"; do
+      if [[ " $ppids " == *" $pid "* ]]; then
+        echo "stopping msrv profile '$pname' (holds GPU $name)"
+        "$MSRV" stop "$pname" >/dev/null 2>&1 || true
+        unloaded=1
+        break
+      fi
+    done
+  done
+
+  # Give the engine a moment to release its context, then report what remains.
+  remain=${#pids[@]}
+  for ((i = 0; i < 10; i++)); do
+    remain=$(gpu_holder_pids "$uuid" | wc -l)
+    (( remain == 0 )) && break
+    sleep 1
+  done
+  if (( remain > 0 )); then
+    echo "note: GPU $name still has $remain compute process(es); foreign holders are left alone"
+  elif (( unloaded )); then
+    echo "GPU $name drained"
+  fi
+}
+
+# profile_hold_check: refuse a manual launch when the profile's cards are held.
+# Floating profiles need at least one free candidate; fixed profiles need all.
+profile_hold_check() {
+  local g pool=() held=0
+  if (( ${#PLACE_GPUS[@]} > 0 )); then pool=("${PLACE_GPUS[@]}"); else pool=("${GPUS[@]}"); fi
+  for g in "${pool[@]}"; do gpu_is_held "$g" && held=$((held + 1)); done
+  (( held )) || return 0
+  if (( ${#PLACE_GPUS[@]} > 0 )); then
+    (( ${#pool[@]} - held >= 1 )) && return 0
+    die "all GPUs for '$NAME' are held/busy ($GPU_DESC) - release one: msrv gpu release <gpu>"
+  fi
+  die "GPU for '$NAME' is held/busy ($GPU_DESC) - release it: msrv gpu release <gpu>"
+}
+
+cmd_gpu_status() {
+  local idx uuid name total used util state held_line pid short_uuid
+  local -a hp=()
+  printf '%-5s %-30s %-14s %-16s %s\n' INDEX NAME UUID MEMORY STATE
+  while IFS=$'\t' read -r idx uuid name total used util; do
+    if gpu_is_held "$uuid"; then state="BUSY (held)"
+    elif (( used > 1024 )); then state="in use"
+    else state="free"; fi
+    short_uuid=${uuid#GPU-}; short_uuid="GPU-${short_uuid:0:8}"
+    printf '%-5s %-30s %-14s %-16s %s\n' "$idx" "$name" "$short_uuid" "${used}/${total} MiB" "$state"
+    if gpu_is_held "$uuid"; then
+      held_line=$(head -n1 "$(gpu_hold_file "$uuid")" 2>/dev/null || true)
+      [[ -n $held_line ]] && printf '      held: %s\n' "$held_line"
+    fi
+    hp=()
+    mapfile -t hp < <(gpu_holder_pids "$uuid")
+    for pid in ${hp[@]+"${hp[@]}"}; do
+      printf '      holder: pid %s %s\n' "$pid" "$(gpu_holder_desc "$pid")"
+    done
+  done < <(gpu_rows)
+
+  # Surface orphan holds whose UUID is not present in nvidia-smi.
+  if [[ -d $GPU_HOLD_DIR ]]; then
+    local f u known
+    for f in "$GPU_HOLD_DIR"/*; do
+      [[ -e $f ]] || continue
+      u=$(basename -- "$f")
+      known=0
+      while IFS=$'\t' read -r idx uuid name total used util; do
+        [[ $uuid == "$u" ]] && { known=1; break; }
+      done < <(gpu_rows)
+      if (( ! known )); then
+        short_uuid=${u#GPU-}; short_uuid="GPU-${short_uuid:0:8}"
+        printf '%-5s %-30s %-14s %-16s %s\n' "-" "(absent)" "$short_uuid" "-" "BUSY (held)"
+      fi
+    done
+  fi
+}
+
+gpu_summary() {
+  local idx uuid name total used util state
+  while IFS=$'\t' read -r idx uuid name total used util; do
+    if gpu_is_held "$uuid"; then state="BUSY (held)"
+    elif (( used > 1024 )); then state="in use"
+    else state="free"; fi
+    printf '  %s  %-28s %-12s %s/%s MiB\n' "$idx" "$name" "$state" "$used" "$total"
+  done < <(gpu_rows)
+}
+
+cmd_gpu_hold() {
+  local spec=${1:-} reason=${2:-} row idx uuid name
+  [[ -n $spec ]] || die "usage: msrv gpu hold <gpu> [reason]"
+  row=$(resolve_gpu "$spec") || exit 1
+  IFS=$'\t' read -r idx uuid name <<<"$row"
+  mkdir -p "$GPU_HOLD_DIR" || die "cannot create $GPU_HOLD_DIR"
+  if gpu_is_held "$uuid"; then
+    echo "GPU $idx ($name) is already held"
+  else
+    printf 'held at %s by %s%s\n' "$(date -Is)" "${SUDO_USER:-${USER:-?}}" \
+      "${reason:+ - $reason}" >"$(gpu_hold_file "$uuid")"
+    echo "GPU $idx ($name) is now BUSY (held) - llama-swap/profiles will not use it"
+  fi
+  evict_gpu "$uuid" "$name"
+  echo
+  cmd_gpu_status
+}
+
+cmd_gpu_release() {
+  local spec=${1:-} row idx uuid name f
+  [[ -n $spec ]] || die "usage: msrv gpu release <gpu>"
+  row=$(resolve_gpu "$spec") || exit 1
+  IFS=$'\t' read -r idx uuid name <<<"$row"
+  f=$(gpu_hold_file "$uuid")
+  if [[ -f $f ]]; then
+    rm -f "$f"
+    echo "GPU $idx ($name) released - available to llama-swap again"
+  else
+    echo "GPU $idx ($name) was not held"
+  fi
+  echo
+  cmd_gpu_status
+}
+
+cmd_gpu_toggle() {
+  local spec=${1:-} row idx uuid name
+  [[ -n $spec ]] || die "usage: msrv gpu toggle <gpu> [reason]"
+  row=$(resolve_gpu "$spec") || exit 1
+  IFS=$'\t' read -r idx uuid name <<<"$row"
+  if gpu_is_held "$uuid"; then cmd_gpu_release "$spec"; else cmd_gpu_hold "$@"; fi
+}
+
+# cmd_gpu_guard is INTERNAL: it is the first element of every generated
+# llama-swap cmd, so `msrv gpu hold` takes effect without regenerating or
+# restarting the router. --fixed: every pooled card is required; --float: at
+# least one pooled card must remain free.
+cmd_gpu_guard() {
+  local mode=fixed pool=() g avail=0
+  while [[ $# -gt 0 ]]; do
+    case $1 in
+      --fixed) mode=fixed; shift ;;
+      --float) mode=float; shift ;;
+      --pool) shift; while [[ $# -gt 0 && $1 != -- ]]; do pool+=("$1"); shift; done ;;
+      --) shift; break ;;
+      *) die "gpu guard: unknown argument '$1'" ;;
+    esac
+  done
+  [[ $# -gt 0 ]] || die "gpu guard: no command to run"
+  for g in ${pool[@]+"${pool[@]}"}; do gpu_is_held "$g" || avail=$((avail + 1)); done
+  if (( ${#pool[@]} == 0 )) \
+     || { [[ $mode == fixed ]] && (( avail < ${#pool[@]} )); } \
+     || { [[ $mode == float ]] && (( avail == 0 )); }; then
+    printf 'msrv: GPU busy (held): %s\n' "${pool[*]:-?}" >&2
+    printf 'msrv: release with `msrv gpu release <gpu>` (see `msrv gpu status`)\n' >&2
+    exit 75
+  fi
+  exec "$@"
+}
+
+cmd_gpu() {
+  case ${1:-status} in
+    status|list) cmd_gpu_status ;;
+    hold)    shift; cmd_gpu_hold "$@" ;;
+    release|free) shift; cmd_gpu_release "$@" ;;
+    toggle)  shift; cmd_gpu_toggle "$@" ;;
+    guard)   shift; cmd_gpu_guard "$@" ;;
+    *) die "usage: msrv gpu [status|hold|release|toggle] [gpu] [reason]" ;;
+  esac
+}
+
+# load_profile <name>: source a conf into THIS shell (start/stop/serve use it).
+load_profile() {
+  local name=$1 conf
+  [[ $name =~ ^[A-Za-z0-9._-]+$ ]] || die "invalid profile name '$name'"
+  conf=$CONF_DIR/$name.conf
+  [[ -f $conf ]] || die "no profile '$name' (see: msrv profiles)"
+  # shellcheck source=/dev/null
+  source "$conf"
+  NAME=$name
+  [[ ${#GPUS[@]} -gt 0 ]] || die "profile $name defines no GPUS"
+  GPU_DESC=${GPU_DESC:?"profile $name: GPU_DESC missing"}
+  PORT=${PORT:?"profile $name: PORT missing"}
+  ALIAS=${ALIAS:?"profile $name: ALIAS missing"}
+  PIDFILE=${PIDFILE:?"profile $name: PIDFILE missing"}
+  LOG=${LOG:?"profile $name: LOG missing"}
+  HEALTH_TIMEOUT=${HEALTH_TIMEOUT:-300}
+  HEALTH_NOTE=${HEALTH_NOTE:-}
+  HEALTH_ENDPOINT=${HEALTH_ENDPOINT:-/health}   # sd-server backends use /v1/models
+  PLACEMENT=${PLACEMENT:-assert}
+  STOP_PATTERN=${STOP_PATTERN:-}
+  URL=http://127.0.0.1:$PORT
+}
+
+preflight_conflicts() {
+  local other pidf opid shared p o
+  for other in $(profiles); do
+    [[ $other == "$NAME" ]] && continue
+    pidf=$(conf_get "$other" PIDFILE)
+    alive_pidfile "$pidf" || continue
+    shared=""
+    while IFS= read -r o; do
+      for p in "${GPUS[@]}"; do
+        [[ $p == "$o" ]] && shared+=" $o"
+      done
+    done < <(conf_get "$other" GPUS)
+    if [[ -n "$shared" ]]; then
+      echo "$other is running (pid $(pid_of "$pidf")) and would share GPU(s):$shared"
+      echo "run: msrv stop $other"
+      exit 1
+    fi
+  done
+}
+
+launch() {
+  setsid "$MSRV" serve "$NAME" >>"$LOG" 2>&1 &
+  SRV=$!
+  echo "$SRV" >"$PIDFILE"
+  echo "launched pid $SRV, waiting for health ${HEALTH_NOTE:+($HEALTH_NOTE)} ..."
+}
+
+wait_health() {
+  local i ep=${HEALTH_ENDPOINT:-/health}
+  for ((i = 0; i < HEALTH_TIMEOUT; i++)); do
+    [[ $(curl -s -m 2 -o /dev/null -w '%{http_code}' "$URL$ep" 2>/dev/null) == 200 ]] && return 0
+    if ! kill -0 "$SRV" 2>/dev/null; then
+      echo "SERVER DIED during load - see $LOG"
+      tail -5 "$LOG" || true
+      rm -f "$PIDFILE"
+      exit 1
+    fi
+    sleep 1
+  done
+  echo "health TIMEOUT - see $LOG"
+  kill "$SRV" 2>/dev/null || true
+  rm -f "$PIDFILE"
+  exit 1
+}
+
+check_placement() {
+  local got want g ok pids
+  sleep 3   # let CUDA contexts settle so compute-apps lists the server pid
+  # The CUDA contexts may belong to a child of the launched server (e.g. a
+  # python engine wrapper spawning the inference engine), so collect the pid
+  # and all transitive descendants and match on the whole set.
+  pids=$(pid_and_descendants "$SRV")
+  got=$(nvidia-smi --query-compute-apps=pid,gpu_uuid --format=csv,noheader \
+        | awk -F', ' -v pids="$pids" '
+          BEGIN { n = split(pids, P, " "); for (i = 1; i <= n; i++) want[P[i]] = 1 }
+          { pid = $1; gsub(/ +/, "", pid); if (pid in want) print $2 }' \
+        | sort -u | paste -sd, -)
+  if [[ ${#PLACE_GPUS[@]} -gt 0 ]]; then
+    # gpu-pick profile: the app may land on ANY of the candidate cards (the
+    # wrapper picks the free one at launch), but on exactly ONE of them.
+    ok=0
+    if [[ -n $got && $(tr ',' ' ' <<<"$got" | wc -w) -eq 1 ]]; then
+      g=$got
+      for p in "${PLACE_GPUS[@]}"; do [[ $g == "$p" ]] && ok=1; done
+    fi
+    (( ok )) && return 0
+    want=$(printf '%s\n' "${PLACE_GPUS[@]}" | sort -u | paste -sd, -)
+  else
+    want=$(printf '%s\n' "${GPUS[@]}" | sort -u | paste -sd, -)
+    [[ $got == "$want" ]] && return 0
+  fi
+  echo "GPU PLACEMENT MISMATCH ($PLACEMENT):"
+  echo " got : ${got:-none}"
+  echo " want: $want ($GPU_DESC)"
+  if [[ $PLACEMENT == assert ]]; then
+    kill "$SRV" 2>/dev/null || true
+    rm -f "$PIDFILE"
+    exit 1
+  fi
+  echo "WARNING: continuing anyway"
+}
+
+model_id() {
+  curl -s -m 5 "$URL/v1/models" | python3 -c \
+    "import json,sys; print(json.load(sys.stdin)['data'][0]['id'].split('/')[-1])" 2>/dev/null || true
+}
+
+report_ok() {
+  local model
+  model=$(model_id)
+  echo "OK: healthy on $GPU_DESC (pid $SRV) · endpoint $URL/v1 · model ${model:-?}"
+}
+
+cmd_start() {
+  load_profile "$1"
+  if alive_pidfile "$PIDFILE"; then
+    echo "already running (pid $(pid_of "$PIDFILE"))"
+    return 0
+  fi
+  profile_hold_check
+  if alive_pidfile "$PROXY_PID"; then
+    die "llama-swap router owns the backends while running (pid $(pid_of "$PROXY_PID")); run 'msrv proxy stop' first for manual launches"
+  fi
+  preflight_conflicts
+  launch
+  wait_health
+  check_placement
+  report_ok
+  if declare -F post_start >/dev/null; then
+    post_start
+  fi
+}
+
+cmd_stop() {
+  load_profile "$1"
+  local p s
+  if alive_pidfile "$PIDFILE"; then
+    p=$(pid_of "$PIDFILE")
+    kill "$p"
+    sleep 3
+    kill -9 "$p" 2>/dev/null || true
+    echo "stopped pid $p"
+  elif [[ -f $PIDFILE ]]; then
+    echo "pid $(pid_of "$PIDFILE") not running"
+  else
+    echo "no pidfile; nothing to stop"
+  fi
+  rm -f "$PIDFILE"
+  if [[ -n $STOP_PATTERN ]]; then
+    for s in $(pgrep -f "$STOP_PATTERN" || true); do
+      kill "$s" 2>/dev/null || true
+    done
+  fi
+}
+
+cmd_serve() {
+  load_profile "$1"
+  declare -F serve >/dev/null || die "profile $NAME defines no serve()"
+  profile_hold_check
+  local joined
+  joined=$(printf '%s,' "${GPUS[@]}")
+  CUDA_VISIBLE_DEVICES=${joined%,}
+  export CUDA_VISIBLE_DEVICES
+  serve
+}
+
+# profile_records <name>: emit the command/env a profile would run, as
+# tab-separated records (P=meta, A=argv, E=exported env) WITHOUT launching it.
+# Same CUDA wiring as cmd_serve; serve()'s final run() is captured, not exec'd.
+profile_records() {
+  (
+    set +eu
+    # shellcheck source=/dev/null
+    source "$CONF_DIR/$1.conf"
+    local ngpu cards guard_mode
+    local -a guard_cards=()
+    ngpu=${#GPUS[@]}
+    if (( ${#PLACE_GPUS[@]} > 0 )); then
+      cards="${PLACE_GPUS[*]}"; guard_mode=float; guard_cards=("${PLACE_GPUS[@]}")
+    else
+      cards="${GPUS[*]}"; guard_mode=fixed; guard_cards=("${GPUS[@]}")
+    fi
+    printf 'P\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${ALIAS:?}" "${DESC:-}" "${PORT:?}" \
+      "${CAPS:-}" "${CODING_VARIANT:-}" "${THINK_OFF_KV:-}" \
+      "${ROLE:-llm}" "${MATRIX_VAR:-}" "${IMG_IN:-}" "$ngpu" "$cards" "${TTL:-}" "${RAM_GIB:-}" "${EXCLUSIVE:-}" \
+      "${SELECTOR_ID:-}" "${SELECTOR_STRATEGY:-}" "${SELECTOR_TARGETS[*]:-}" "${SPILLOVER:-}" \
+      "${SELECTOR_NAME:-}" "${SELECTOR_DESC:-}" "${VARIANT_IDS[*]:-}" "${UNLISTED:-}"
+    pre_env=$(env | grep -v '^_=' | sort)
+    joined=$(printf '%s,' "${GPUS[@]}")
+    CUDA_VISIBLE_DEVICES=${joined%,}
+    export CUDA_VISIBLE_DEVICES
+    run() {
+      local a
+      # Every generated backend starts through the hold guard: toggling a GPU
+      # busy takes effect at the next load without regenerating this config.
+      for a in "$MSRV" gpu guard "--$guard_mode" --pool "${guard_cards[@]}" --; do
+        [[ $a =~ [^A-Za-z0-9_./:=%-] ]] && a="'${a//\'/\'\\\'\'}'"
+        printf 'A\t%s\n' "$a"
+      done
+      for a in "$@"; do
+        [[ $a =~ [^A-Za-z0-9_./:=%-] ]] && a="'${a//\'/\'\\\'\'}'"
+        printf 'A\t%s\n' "$a"
+      done
+    }
+    serve
+    env | grep -v '^_=' | sort | comm -13 <(printf '%s\n' "$pre_env") - | \
+      sed 's/^/E\t/'
+  )
+}
+
+# swap-config: llama-swap YAML on stdout (write it via: msrv proxy start).
+cmd_swap_config() {
+  local name data
+  data=$(mktemp /tmp/msrv-swapconfig.XXXXXX)
+  # shellcheck disable=SC2064
+  trap "rm -f '$data'" EXIT
+  {
+    for name in $(profiles); do
+      profile_records "$name"
+    done
+  } >"$data"
+  # python reads the program from the heredoc, the data from $data (argv[1])
+  python3 - "$data" <<'PYEOF'
+import itertools, os
+import re, sys
+
+models, cur = [], None
+for line in open(sys.argv[1]):
+    kind, _, val = line.rstrip("\n").partition("\t")
+    if kind == "P":
+        f = (val.split("\t") + [""] * 22)[:22]
+        cur = {"alias": f[0], "desc": f[1], "port": f[2], "caps": f[3],
+               "coding": f[4], "think_kv": f[5], "role": f[6] or "llm",
+               "mvar": f[7], "img_in": f[8], "ngpu": f[9], "cards": f[10],
+               "ttl": f[11], "ram": int(f[12] or "0"), "exclusive": f[13],
+               "selector": f[14], "sstrat": f[15], "stargets": f[16].split(),
+               "spillover": f[17], "selname": f[18], "seldesc": f[19],
+               "variant_ids": f[20].split(), "unlisted": f[21],
+               "args": [], "env": []}
+        models.append(cur)
+    elif cur is not None and kind == "A":
+        cur["args"].append(val)
+    elif cur is not None and kind == "E":
+        cur["env"].append(val)
+
+SAFE = re.compile(r"^[A-Za-z0-9._:/=@%+-]+$")
+def q(s):  # YAML scalar: plain when safe, else double-quoted
+    return s if s and SAFE.match(s) else '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+# Unsloth doc sampling presets (llama-swap setParamsByID variants -> the same
+# running process, request-rewritten; server flags carry the thinking-mode base).
+INSTRUCT_PRESET = [("temperature", "0.7"), ("top_p", "0.8"), ("top_k", "20"),
+                   ("min_p", "0.0"), ("presence_penalty", "1.5"),
+                   ("repetition_penalty", "1.0")]
+CODING_PRESET = [("temperature", "0.6"), ("top_p", "0.95"), ("top_k", "20"),
+                 ("min_p", "0.0"), ("presence_penalty", "0.0"),
+                 ("repetition_penalty", "1.0")]
+
+def emit_filters(m):
+    variants = []
+    if m["think_kv"]:
+        variants.append(("instruct", INSTRUCT_PRESET, m["think_kv"]))
+    if m["coding"]:
+        variants.append(("coding", CODING_PRESET, None))
+    if not variants:
+        return
+    print("    filters:")
+    print("      setParamsByID:")
+    # ${MODEL_ID} = this profile's own id; VARIANT_IDS adds other ids (e.g. the
+    # selector that fronts a multi-instance family) whose :instruct/:coding
+    # requests land on THIS model with the variant params applied.
+    for base in ["${MODEL_ID}"] + m["variant_ids"]:
+        for name, preset, think_kv in variants:
+            print('        "%s:%s":' % (base, name))
+            for k, v in preset:
+                print("          %s: %s" % (k, v))
+            if think_kv:
+                k, _, v = think_kv.partition(":")
+                print("          chat_template_kwargs:")
+                print("            %s: %s" % (k, v) if v in ("true", "false")
+                      else '            %s: "%s"' % (k, v))
+
+print("# GENERATED by `msrv swap-config` from ~/bin/msrv.d/*.conf - edit the confs, not this.")
+print("# Regenerate + apply: msrv proxy start (restarts the router if config changed).")
+print("healthCheckTimeout: 660   # q6 tiering cold load: HEALTH_TIMEOUT 600 + slack")
+print("globalTTL: 0              # 0 = resident until swapped; per-model ttl (conf TTL=<s>) frees idle engines")
+print("unloadTimeout: 30         # tiered engines flush .tier sidecars on SIGTERM")
+print("sendLoadingState: true    # clients see 'loading' progress in reasoning stream")
+print("includeAliasesInList: false  # :instruct/:coding variants hidden from /v1/models (WebUI is chat/research only; explicit suffixed requests still work)")
+print("logToStdout: none")
+print("logLevel: warn             # privacy: no per-request access lines logged (RAM or disk)")
+print("captureBuffer: 0           # privacy: no request/response captures")
+print("models:")
+for m in models:
+    print("  %s:" % q(m["alias"]))
+    if not m["args"]:
+        sys.exit("ERROR: profile %s captured no cmd (serve() must end in run ...)" % m["alias"])
+    print("    cmd: %s" % q(" ".join(m["args"])))
+    print("    proxy: http://127.0.0.1:%s" % m["port"])
+    if m["desc"]:
+        print("    description: %s" % q(m["desc"]))
+    if m["ttl"] and re.fullmatch(r"[0-9]+", m["ttl"]):
+        print("    ttl: %s" % m["ttl"])
+    if m["unlisted"]:
+        # hidden from /v1/models but still requestable by exact id: used for the
+        # concrete instances behind a selector, so clients only ever pick the
+        # one public id and cannot bypass spillover by naming an instance.
+        print("    unlisted: true")
+    if m["role"] == "image":
+        # sd-server: no /health endpoint -> readiness via /v1/models; hidden from
+        # /v1/models (Open WebUI's Images engine takes the model id by hand).
+        print("    checkEndpoint: /v1/models")
+        if not m["unlisted"]:
+            print("    unlisted: true")
+    if m["role"] == "video":
+        # ComfyUI: readiness via /system_stats; hidden from /v1/models because
+        # Open WebUI drives it as a video connection, not a chat model.
+        print("    checkEndpoint: /system_stats")
+        if not m["unlisted"]:
+            print("    unlisted: true")
+    emit_filters(m)
+    if m["env"]:
+        print("    env:")
+        for e in m["env"]:
+            print("      - %s" % q(e))
+    if m["role"] == "image":
+        print("    capabilities:")
+        print("      in: [text, image]" if m["img_in"] else "      in: [text]")
+        print("      out: [image]")
+    elif m["role"] == "video":
+        print("    capabilities:")
+        print("      in: [text, image]" if m["img_in"] else "      in: [text]")
+        print("      out: [video]")
+    elif m["caps"]:
+        print("    capabilities:")
+        print("      in: [text, %s]" % m["caps"])
+        print("      out: [text]")
+
+# Selectors: one virtual model id resolved PER REQUEST across several instances
+# of the same weights. `spillover` fills target 1 up to `spillover: N` in-flight
+# requests, then starts target 2 - i.e. one GPU while you run one session, a
+# second full-weight engine the moment a second request lands concurrently.
+# llama-swap requires every spillover target to appear together in one expanded
+# matrix set; the feasibility enumeration below produces that automatically when
+# each instance declares a 1-card pool over distinct cards.
+sels = [m for m in models if m["selector"]]
+if sels:
+    known = {m["alias"] for m in models}
+    for m in sels:
+        for t in m["stargets"]:
+            if t not in known:
+                sys.exit("ERROR: selector %s target %s is not a profile ALIAS"
+                         % (m["selector"], t))
+    print("selectors:")
+    for m in sels:
+        print("  %s:" % q(m["selector"]))
+        print("    strategy: %s" % (m["sstrat"] or "spillover"))
+        print("    targets:")
+        for t in m["stargets"]:
+            print("      - %s" % q(t))
+        if m["spillover"]:
+            print("    settings:")
+            print("      spillover: %s" % m["spillover"])
+        if m["selname"]:
+            print("    name: %s" % q(m["selname"]))
+        if m["seldesc"]:
+            print("    description: %s" % q(m["seldesc"]))
+
+# Matrix routing (only emitted when image profiles exist; chat-only configs keep
+# llama-swap's default one-at-a-time behaviour). Feasibility rule: a set of
+# profiles may run CONCURRENTLY IFF each profile can be placed on a DISTINCT card
+# within its allowed pool (msrv "auto1" profiles float over PLACE_GPUS; fixed
+# profiles declare a single GPUS; multi-GPU chats occupy every card and run
+# alone). We enumerate the MAXIMAL feasible subsets and emit each as an `&`
+# expression - llama-swap's subset semantics then covers every smaller combo.
+# Chats and image engines share the same rule; at most ONE engine may sit in a
+# set (engines were mutually exclusive when the image engines shared a card, and
+# that remains the policy). EXCLUSIVE=1 marks a multi-card profile whose cards
+# must be quiesced when it launches (a fixed card pair): the matrix then admits a
+# co-tenant only on a card the pair does NOT hold, and pair-wait --evict-url
+# cooperatively unloads anything still bound to the pair's cards at launch
+# (the 2026-10-09 22:55 slot-guard race). The matrix is advisory: gpu-pick
+# re-checks live memory/bindings, so no card is double-booked; an
+# oversubscribed request evicts by evict_costs. evict_costs: chat 40 /
+# engine 10 (engines yield first).
+imgs = [m for m in models if m["role"] in ("image", "video")]
+
+def cards_of(m):
+    return [c for c in (m["cards"] or "").split() if c]
+
+def solo(m):
+    return int(m["ngpu"] or "1") > 1
+
+def is_img(m):
+    return m["role"] in ("image", "video")
+
+all_cards = []
+for m in models:
+    for c in cards_of(m):
+        if c not in all_cards:
+            all_cards.append(c)
+
+# RAM feasibility: two Strata engines can't be resident together even when
+# their cards are disjoint - each locks ~50-55 GiB of the box (a second engine's
+# page-lock then thrashes for minutes instead of serving). Profiles declare
+# RAM_GIB=<gib the engine may lock> (default 0 = not applicable: llama.cpp
+# profiles stream from disk and coexist fine); a combo is feasible only if the
+# sum of RAM_GIB fits beside ~8 GiB of OS/file cache.
+def feasible(combo):
+    """True if every profile in combo can take `ngpu` distinct cards from its
+    pool (a multi-card profile such as a 2x pair consumes as many cards
+    as it declares, singles take one)."""
+    # EXCLUSIVE=1 (a fixed multi-card pair): its cards must be QUIESCED at
+    # launch, which is an ORDERING guarantee, not a co-tenancy veto. A co-tenant
+    # lives beside the pair IFF it can occupy a card OUTSIDE the pair's pool
+    # (the backtracker below enforces that: the pair takes both cards, so a
+    # card-restricted profile still cannot qualify). While the pair is hot,
+    # gpu-pick skips its cards and floaters land elsewhere; a
+    # co-tenant squatting a pair card at launch is evicted cooperatively
+    # (pair-wait --evict-url -> llama-swap POST /api/models/unload/<model>).
+    pools = [(cards_of(m), int(m["ngpu"] or "1")) for m in combo]
+
+    def bt(i, taken):
+        if i == len(pools):
+            return True
+        cards, need = pools[i]
+        free = [c for c in dict.fromkeys(cards) if taken.get(c, 0) == 0]
+        if len(free) < need:
+            return False
+        if need == 1:
+            for c in free:
+                if bt(i + 1, taken | {c: 1}):
+                    return True
+            return False
+        return any(bt(i + 1, taken | {c: need for c in take})
+                   for take in itertools.combinations(free, need))
+
+    if sum(m["ram"] for m in combo) > os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30 - 8:
+        return False   # engine RAM envelopes (strata arena page-locks) overlap
+    return bt(0, {})
+
+singles = models  # every profile is a matrix variable; feasibility() handles
+                  # multi-card profiles (a 2x pair consumes both cards)
+vars_out = [(m["mvar"] or ("i%d" % i if is_img(m) else "c%d" % i), m)
+            for i, m in enumerate(singles, 1)]
+var_of = {id(m): v for v, m in vars_out}
+order = {v: i for i, (v, _) in enumerate(vars_out)}
+
+import itertools
+_combos = []
+for r in range(1, len(all_cards) + 1):
+    for c in itertools.combinations(singles, r):
+        if sum(is_img(m) for m in c) <= 1 and feasible(c):
+            _combos.append(c)
+_ids = [frozenset(id(m) for m in c) for c in _combos]
+_maximal = [c for i, c in enumerate(_combos)
+            if not any(_ids[i] < _ids[j] for j in range(len(_combos)))]
+_maximal.sort(key=lambda c: tuple(order[var_of[id(m)]] for m in c))
+lsets = [" & ".join(var_of[id(m)] for m in combo) for combo in _maximal]
+
+if imgs:
+    print("routing:")
+    print("  router:")
+    print("    use: matrix")
+    print("    settings:")
+    print("      matrix:")
+    print("        vars:")
+    for v, m in vars_out:
+        print("          %s: %s" % (v, q(m["alias"])))
+    print("        evict_costs:")
+    for v, m in vars_out:
+        print("          %s: %d" % (v, 10 if is_img(m) else 40))
+    print("        sets:")
+    for j, expr in enumerate(lsets, 1):
+        print('          combo%d: "%s"' % (j, expr))
+PYEOF
+}
+
+status_row() {
+  local name=$1 loaded=$2 pidf pid st
+  pidf=$(conf_get "$name" PIDFILE)
+  st=stopped; pid=-
+  if alive_pidfile "$pidf"; then st=running; pid=$(pid_of "$pidf")
+  elif [[ " $loaded " == *" $(conf_get "$name" PORT) "* ]]; then st=router-live; pid=$(pid_of "$PROXY_PID")
+  fi
+  printf '%-18s %-11s %-8s %-6s %s\n' "$name" "$st" "$pid" \
+    "$(conf_get "$name" PORT)" "$(conf_get "$name" GPU_DESC)"
+}
+
+cmd_status() {
+  local name
+  if [[ $# -ge 1 ]]; then
+    name=$1
+    load_profile "$name"
+    local st=stopped pid=-
+    if alive_pidfile "$PIDFILE"; then st=running; pid=$(pid_of "$PIDFILE"); fi
+    printf 'profile: %s\n' "$NAME"
+    printf 'desc:    %s\n' "${DESC:--}"
+    printf 'state:   %s (pid %s)\n' "$st" "$pid"
+    printf 'endpoint: %s/v1\n' "$URL"
+    printf 'gpus:    %s\n' "$GPU_DESC"
+    printf 'pidfile: %s\n' "$PIDFILE"
+    printf 'log:     %s\n' "$LOG"
+    [[ $st == running ]] && printf 'model:   %s\n' "$(model_id)"
+    return 0
+  fi
+  printf 'GPUs:\n'
+  gpu_summary
+  printf '\n%-18s %-11s %-8s %-6s %s\n' PROFILE STATE PID PORT GPUs
+  local loaded=""
+  if alive_pidfile "$PROXY_PID"; then
+    loaded=$(curl -s -m 3 "http://127.0.0.1:$PROXY_PORT/running" | python3 -c "
+import json, sys
+print(' '.join(r.get('proxy', '').rsplit(':', 1)[-1] for r in json.load(sys.stdin).get('running', [])))" 2>/dev/null || true)
+  fi
+  for name in $(profiles); do
+    status_row "$name" "$loaded"
+  done
+  if alive_pidfile "$PROXY_PID"; then
+    echo "proxy              running  $(pid_of "$PROXY_PID") $PROXY_PORT router (:8455 -> all profiles)"
+  else
+    echo "proxy              stopped  -        $PROXY_PORT router (:8455 -> all profiles)"
+  fi
+}
+
+cmd_profiles() {
+  local name
+  for name in $(profiles); do
+    printf '%-18s %s\n' "$name" "$(conf_get "$name" DESC)"
+  done
+}
+
+# Route table (`msrv routes`; the retired msrv-proxy.py rollback router also
+# used this format): <alias>\t<port>\t<primary-flag>
+cmd_routes() {
+  local name
+  for name in $(profiles); do
+    printf '%s\t%s\t%s\n' "$(conf_get "$name" ALIAS)" "$(conf_get "$name" PORT)" \
+      "$(conf_get "$name" PRIMARY)"
+  done
+}
+
+backend_ports() {
+  local n
+  for n in $(profiles); do
+    conf_get "$n" PORT
+  done | sort -n | paste -sd/ -
+}
+
+proxy_start() {
+  local url=http://127.0.0.1:$PROXY_PORT p tsv6 fp cfg_changed=0
+  [[ -x $LSWAP ]] || die "llama-swap not installed at $LSWAP"
+
+  # keep the generated config in sync with msrv.d (atomic write)
+  if ! mkdir -p "$(dirname "$LSWAP_CONF")" || ! "$MSRV" swap-config >"$LSWAP_CONF.tmp"; then
+    rm -f "$LSWAP_CONF.tmp"
+    die "swap-config generation failed"
+  fi
+  if [[ -f $LSWAP_CONF ]] && cmp -s "$LSWAP_CONF.tmp" "$LSWAP_CONF"; then
+    rm -f "$LSWAP_CONF.tmp"
+  else
+    mv "$LSWAP_CONF.tmp" "$LSWAP_CONF"
+    echo "llama-swap config updated: $LSWAP_CONF"
+    cfg_changed=1
+  fi
+
+  # llama-swap reads config.yaml only at startup (no hot reload), so a changed
+  # config must restart the router or the daemon keeps serving stale profiles
+  # (e.g. old gpu-pick card order). Resident backends unload; globalTTL: 0
+  # models reload on the next request, now with the fresh profile.
+  if alive_pidfile "$PROXY_PID" && (( cfg_changed )); then
+    echo "config changed while router is running - restarting router to apply"
+    proxy_stop
+  fi
+
+  if alive_pidfile "$PROXY_PID"; then
+    echo "proxy already running (pid $(pid_of "$PROXY_PID"))"
+  else
+    # -u the expert-tiering knobs so inherited values never leak into a
+    # cold-started backend's auto-fit (confs set what they need explicitly).
+    setsid env -u LLAMA_EXPERT_S -u LLAMA_EXPERT_TMAX -u LLAMA_EXPERT_FMAX -u LLAMA_EXPERT_HOT \
+      "$LSWAP" --config "$LSWAP_CONF" --listen "127.0.0.1:$LLS_PORT" >>"$PROXY_LOG" 2>&1 &
+    p=$!
+    echo "$p" >"$PROXY_PID"
+    sleep 1
+    if ! kill -0 "$p" 2>/dev/null; then
+      echo "proxy DIED on start - see $PROXY_LOG"
+      tail -5 "$PROXY_LOG" || true
+      rm -f "$PROXY_PID"
+      exit 1
+    fi
+    if ! curl -s -m 5 -o /dev/null "http://127.0.0.1:$LLS_PORT/v1/models"; then
+      echo "proxy not answering on 127.0.0.1:$LLS_PORT"
+      kill "$p" 2>/dev/null || true
+      rm -f "$PROXY_PID"
+      exit 1
+    fi
+    echo "proxy up: pid $p · 127.0.0.1:$LLS_PORT (llama-swap, private - clients talk to usage-front)"
+  fi
+
+  # usage-front: owns every client entrance (:8455 loopback, tailnet v4+v6, and
+  # a tunnel-only loopback port consumed by the auth front below) and records
+  # one usage line per /v1/* POST (see bin/usage-front.py header). It replaces
+  # the old ts-v6-forwarder here, which doubled as the tailnet entrance.
+  if ! alive_pidfile "$USAGE_PID"; then
+    tsv6=$(ip -6 addr show tailscale0 scope global 2>/dev/null | grep -o 'fd[0-9a-f:]*' | head -1 || true)
+    binds="127.0.0.1:$PROXY_PORT=local,127.0.0.1:$USAGE_KPORT=$LAB_TAG"
+    if [[ -n $tsv6 ]]; then
+      binds+=",$TSIP:$PROXY_PORT=tailnet,[$tsv6]:$PROXY_PORT=tailnet"
+    else
+      echo "WARNING: no tailscale ULA found - name/AAAA access unavailable"
+    fi
+    mkdir -p "$USAGE_DIR"
+    setsid env UF_BINDS="$binds" UF_TARGET=$LLS_PORT UF_USAGE_DIR="$USAGE_DIR" \
+      python3 "$BIN_DIR/usage-front.py" usagefront >>"$USAGE_LOG" 2>&1 &
+    sleep 1
+    up=$(pgrep -f "[u]sage-front.py usagefront" | head -1 || true)
+    if [[ -n $up ]]; then
+      echo "$up" >"$USAGE_PID"
+    else
+      echo "WARNING: usage-front failed - see $USAGE_LOG"
+    fi
+  fi
+
+  # token front for the lab-box SSH tunnel (loopback-only, see auth-front.py)
+  if [[ ! -f $AUTH_TOKEN ]]; then
+    echo "WARNING: no $AUTH_TOKEN - tunnel front not started (shared-box access needs it)"
+  elif ! alive_pidfile "$PROXY_APID"; then
+    setsid env OWT_PORT=$AUTH_FRONT_PORT OWT_TARGET=$USAGE_KPORT OWT_BIND=127.0.0.1 \
+      OWT_TOKEN_FILE=$AUTH_TOKEN \
+      python3 "$BIN_DIR/auth-front.py" authfront$AUTH_FRONT_PORT >>"$PROXY_ALOG" 2>&1 &
+    sleep 1
+    ap=$(pgrep -f "[a]uth-front.py authfront$AUTH_FRONT_PORT" | head -1 || true)
+    if [[ -n $ap ]]; then
+      echo "$ap" >"$PROXY_APID"
+    else
+      echo "WARNING: auth front failed - see $PROXY_ALOG"
+    fi
+  fi
+
+  echo "tailnet: ${TAILNET_NAME:+http://$TAILNET_NAME:$PROXY_PORT · }http://$TSIP:$PROXY_PORT → backends $(backend_ports)"
+  echo "tunnel:  ssh -N $LAB_SSH_HOST → http://127.0.0.1:18455 on the lab box (token $(basename "$AUTH_TOKEN"), 401 without it)"
+}
+
+proxy_stop() {
+  local p
+  if alive_pidfile "$PROXY_PID"; then
+    p=$(pid_of "$PROXY_PID")
+    kill "$p"
+    sleep 1
+    kill -9 "$p" 2>/dev/null || true
+    echo "stopped proxy pid $p"
+  else
+    echo "no proxy pidfile; nothing to stop"
+  fi
+  rm -f "$PROXY_PID"
+  for p in $(pgrep -f "[l]lama-swap --config" || true); do kill "$p" 2>/dev/null || true; done
+  for p in $(pgrep -f "[m]srv-proxy.py" || true); do kill "$p" 2>/dev/null || true; done   # legacy python router
+  if [[ -f $USAGE_PID ]]; then
+    kill "$(pid_of "$USAGE_PID")" 2>/dev/null || true
+    rm -f "$USAGE_PID"
+    echo "stopped usage front"
+  fi
+  for p in $(pgrep -f "[u]sage-front.py usagefront" || true); do
+    kill "$p" 2>/dev/null || true
+  done
+  if [[ -f $PROXY_FPID ]]; then
+    kill "$(pid_of "$PROXY_FPID")" 2>/dev/null || true
+    rm -f "$PROXY_FPID"
+    echo "stopped proxy v6 forwarder"
+  fi
+  for p in $(pgrep -f "[t]s-v6-forwarder.py proxy$PROXY_PORT" || true); do
+    kill "$p" 2>/dev/null || true
+  done
+  if [[ -f $PROXY_APID ]]; then
+    kill "$(pid_of "$PROXY_APID")" 2>/dev/null || true
+    rm -f "$PROXY_APID"
+    echo "stopped proxy auth front"
+  fi
+  for p in $(pgrep -f "[a]uth-front.py authfront$AUTH_FRONT_PORT" || true); do
+    kill "$p" 2>/dev/null || true
+  done
+}
+
+cmd_proxy() {
+  case ${1:-status} in
+    start)  proxy_start ;;
+    stop)   proxy_stop ;;
+    unload)
+      curl -s -m 10 -X POST "http://127.0.0.1:$PROXY_PORT/api/models/unload"
+      echo " <- llama-swap: all models unloaded, GPUs free (backends still auto-load on request)"
+      ;;
+    status)
+      if alive_pidfile "$PROXY_PID"; then
+        echo "proxy: running (pid $(pid_of "$PROXY_PID")) 127.0.0.1:$LLS_PORT (private)"
+      else
+        echo "proxy: stopped"
+      fi
+      if alive_pidfile "$USAGE_PID"; then
+        echo "usage front: running (pid $(pid_of "$USAGE_PID")) :$PROXY_PORT + tailnet -> :$LLS_PORT (records: $USAGE_DIR)"
+      else
+        echo "usage front: stopped"
+      fi
+      if alive_pidfile "$PROXY_APID"; then
+        echo "auth front: running (pid $(pid_of "$PROXY_APID")) :$AUTH_FRONT_PORT -> :$USAGE_KPORT (token required; $(wc -l < "$PROXY_ALOG" 2>/dev/null || echo 0) log lines)"
+      else
+        echo "auth front: stopped"
+      fi
+      ;;
+    *) die "usage: msrv proxy start|stop|status" ;;
+  esac
+}
+
+usage() {
+  awk 'NR>1 && /^#/ { sub(/^# ?/, ""); print; next } NR>1 { exit }' "$0"
+}
+
+cmd_usage() {
+  python3 - "$@" "$USAGE_DIR" <<'PYEOF'
+import glob, json, os, sys, time, collections
+
+out = sys.argv[-1]
+sys.argv = sys.argv[:-1] or sys.argv
+arg = sys.argv[1] if len(sys.argv) > 1 else "all"
+if arg not in ("all", ""):
+    if not arg.isdigit():
+        sys.exit("usage: msrv usage [days|all]")
+    cutoff = time.strftime("%Y%m%d", time.strptime(
+        time.strftime("%Y%m%d", time.localtime(time.time() - (int(arg) - 1) * 86400)), "%Y%m%d"))
+    files = [f for f in sorted(glob.glob(os.path.join(out, "usage-*.jsonl")))
+             if os.path.basename(f)[6:14] >= cutoff]
+else:
+    files = sorted(glob.glob(os.path.join(out, "usage-*.jsonl")))
+if not files:
+    print("no usage records yet in %s" % out)
+    sys.exit(0)
+
+agg = collections.defaultdict(lambda: [0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0])
+days = collections.defaultdict(lambda: [0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0])
+nfiles = nrec = bad = 0
+for path in files:
+    nfiles += 1
+    with open(path, "rb") as f:
+        for line in f:
+            try:
+                r = json.loads(line)
+                a = agg[(r.get("u") or "?", r.get("m") or "?")]
+                d = days[os.path.basename(path)[6:14]]
+                for tgt in (a, d):
+                    tgt[0] += 1; tgt[1] += r.get("hit") or 0
+                    tgt[2] += r.get("miss") or 0; tgt[3] += r.get("out") or 0
+                    # engine timings: weighted rates are miss/pms and out/dms
+                    tgt[4] += r.get("pms") or 0.0; tgt[5] += r.get("dms") or 0.0
+                    tgt[6] += r.get("dur") or 0.0
+                    tgt[7] += 1 if r.get("dur") is not None else 0
+                nrec += 1
+            except Exception:
+                bad += 1
+
+def rate(num, ms):
+    return (num / ms * 1000.0) if ms > 0 else None
+
+def fmt(rows, label):
+    if not rows:
+        print("no records"); return
+    wu = max([9] + [len(u) for (u, _) in rows])
+    wm = max([6] + [len(m) for (_, m) in rows])
+    print("%-*s %-*s %9s %10s %10s %10s %11s %11s %8s" % (
+        wu, "user", wm, "model", "requests", "cache-hit", "cache-miss", "output",
+        "prefill t/s", "decode t/s", "avg dur"))
+    for (u, m), v in rows.items():
+        pre, dec = rate(v[2], v[4]), rate(v[3], v[5])
+        adur = (v[6] / v[7]) if v[7] else None
+        print("%-*s %-*s %9d %10d %10d %10d %11s %11s %8s" % (
+            wu, u, wm, m, v[0], v[1], v[2], v[3],
+            "%.1f" % pre if pre else "-",
+            "%.1f" % dec if dec else "-",
+            "%.1f" % adur if adur else "-"))
+    t = [sum(col[i] for col in rows.values()) for i in range(6)] + \
+        [sum(col[6] for col in rows.values()), sum(col[7] for col in rows.values())]
+    print("%-*s %-*s %9d %10d %10d %10d %11s %11s %8s" % (
+        wu, "TOTAL", wm, "%s: %d" % (label, len(rows)), t[0], t[1], t[2], t[3],
+        "%.1f" % rate(t[2], t[4]) if t[4] else "-",
+        "%.1f" % rate(t[3], t[5]) if t[5] else "-",
+        "%.1f" % (t[6] / t[7]) if t[7] else "-"))
+
+keys = sorted(agg, key=lambda k: (k[0], -agg[k][0]))
+fmt({k: agg[k] for k in keys}, "user+model rows")
+if bad:
+    print("\n%d malformed record lines skipped" % bad, file=sys.stderr)
+print("\n%d record(s) in %d file(s) under %s" % (nrec, nfiles, out), file=sys.stderr)
+PYEOF
+}
+
+main() {
+  local cmd=${1:-}
+  [[ $# -gt 0 ]] && shift
+  case $cmd in
+    start)    [[ $# -eq 1 ]] || die "usage: msrv start <profile>"; cmd_start "$1" ;;
+    stop)     [[ $# -eq 1 ]] || die "usage: msrv stop <profile>"; cmd_stop "$1" ;;
+    serve)    [[ $# -eq 1 ]] || die "usage: msrv serve <profile>"; cmd_serve "$1" ;;
+    status)   cmd_status "$@" ;;
+    profiles) cmd_profiles ;;
+    routes)   cmd_routes ;;
+    swap-config) cmd_swap_config ;;
+    proxy)    cmd_proxy "$@" ;;
+    gpu)      cmd_gpu "$@" ;;
+    usage)    cmd_usage "$@" ;;
+    help|"")  usage ;;
+    *)        usage; die "unknown command '$cmd'" ;;
+  esac
+}
+
+main "$@"

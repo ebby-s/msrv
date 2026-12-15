@@ -1,0 +1,9 @@
+[Unit]
+Description=Open WebUI privacy scrub (orphaned files + VACUUM webui.db)
+After=open-webui.service
+
+[Service]
+Type=oneshot
+User=__USER__
+Nice=10
+ExecStart=__BIN_DIR__/openwebui-scrub

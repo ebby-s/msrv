@@ -1,0 +1,146 @@
+#!/bin/bash
+# gpu-pick: launch-time free-GPU picker for msrv floating profiles.
+#
+# Usage:
+#   gpu-pick [--free-mib N] [--log FILE] \
+#            --on <uuid> [<uuid>...] --exec <cmd> [args...] \
+#            [--on <uuid>... --exec <cmd>...] ...
+#
+# All --on UUIDs form the candidate pool; priority is DECLARATION ORDER (the
+# first --on group is preferred). Each --exec binds the command to run for the
+# UUIDs declared since the previous --exec, so different cards can run
+# different commands/flags (e.g. a larger quant on one card, a smaller one on another).
+#
+# A card is "free" when memory.used < --free-mib (default 2048 MiB; an idle
+# card shows ~5 MiB, a resident 27B model 20-31 GiB) AND it is not already
+# bound by another running backend AND it is not held by `msrv gpu hold`.
+# The binding check reads the winners of
+# past runs from /proc/<pid>/environ: sd-server creates its CUDA context lazily
+# (first request), so memory.used can still read ~0 while the card is spoken
+# for - without this a lazy image engine and a fresh chat could both land on it.
+# The first free candidate wins: its group's command is exec'd (same pid/argv)
+# with CUDA_VISIBLE_DEVICES set to the winner and GPU_PICK_UUID/GPU_PICK_MIB
+# exported.
+#
+# If no candidate is free this exits 1 with a per-card breakdown: llama-swap
+# then reports the model as failed to load, so clients see a clean error
+# instead of an OOM on a busy card.
+set -euo pipefail
+
+usage() {
+  echo "usage: gpu-pick [--free-mib N] [--log FILE] --on <uuid>... --exec <cmd> [args...] [--on ... --exec ...]..." >&2
+  exit 2
+}
+
+free_mib=${GPU_FREE_MAX_MIB:-2048}
+log=${GPU_PICK_LOG:-/tmp/gpu-pick.log}
+
+# Persistent GPU holds are shared with `msrv gpu hold`; env.conf may override
+# the location. A held card is skipped exactly like a card in use.
+if [[ -f "$(dirname -- "${BASH_SOURCE[0]}")/msrv.d/env.conf" ]]; then
+  # shellcheck source=/dev/null
+  set +u; . "$(dirname -- "${BASH_SOURCE[0]}")/msrv.d/env.conf" 2>/dev/null || true; set -u
+fi
+MSRV_STATE_DIR=${MSRV_STATE_DIR:-$HOME/.local/state/msrv}
+GPU_HOLD_DIR=${GPU_HOLD_DIR:-$MSRV_STATE_DIR/held}
+
+declare -a pool=()
+declare -A cmd_of=()      # uuid -> group id
+declare -a cmd_join=()    # group id -> args joined with US (0x1f)
+gid=0
+pending=()
+
+join_us() { local out="" a; for a in "$@"; do out+="$a"$'\x1f'; done; printf '%s' "${out%$'\x1f'}"; }
+
+while (($#)); do
+  case $1 in
+    --free-mib) free_mib=${2:-}; shift 2 ;;
+    --log)      log=${2:-};      shift 2 ;;
+    --on)
+      shift
+      while (($#)) && [[ $1 != --on && $1 != --exec ]]; do pending+=("$1"); shift; done
+      ;;
+    --exec)
+      shift
+      cmd=()
+      while (($#)) && [[ $1 != --on ]]; do cmd+=("$1"); shift; done
+      ((${#cmd[@]})) || { echo "gpu-pick: --exec with no command" >&2; usage; }
+      cmd_join[$gid]=$(join_us "${cmd[@]}")
+      for u in "${pending[@]}"; do pool+=("$u"); cmd_of[$u]=$gid; done
+      pending=(); gid=$((gid + 1))
+      ;;
+    *) usage ;;
+  esac
+done
+
+((${#pool[@]})) || usage
+((${#pending[@]} == 0)) || { echo "gpu-pick: trailing --on with no --exec" >&2; usage; }
+[[ $free_mib =~ ^[0-9]+$ ]] || { echo "gpu-pick: --free-mib/GPU_FREE_MAX_MIB must be an integer (MiB)" >&2; exit 2; }
+
+# one nvidia-smi pass: uuid -> MiB in use
+declare -A used=()
+while IFS=',' read -r uuid mem; do
+  [[ -n $uuid ]] && used[$uuid]=$mem
+done < <(nvidia-smi --query-gpu=uuid,memory.used --format=csv,noheader,nounits 2>/dev/null | tr -d ' ')
+
+# reserve cards bound by an already-running backend (even if it has not allocated
+# yet - sd-server binds lazily). The strata engine is included in the scan: it sets
+# CUDA_VISIBLE_DEVICES to nvidia-smi INDICES ("1,2"), so numeric entries are
+# translated via idx_uuid before counting a card as claimed. pgrep -x matches
+# the executable name, so this never matches gpu-pick itself or the
+# not-yet-exec'd command in our own argv.
+declare -A idx_uuid=()
+while IFS=',' read -r idx uuid; do
+  [[ -n $idx && -n $uuid ]] && idx_uuid[$idx]=${uuid// /}
+done < <(nvidia-smi --query-gpu=index,uuid --format=csv,noheader 2>/dev/null)
+declare -A claimed=()
+for pat in llama-server ninfer-serve sd-server strata; do
+  while read -r pid; do
+    [[ -n $pid ]] || continue
+    cvd=$(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null | sed -n 's/^CUDA_VISIBLE_DEVICES=//p' | head -1)
+    [[ -n $cvd ]] || continue
+    IFS=',' read -r -a gpus <<<"$cvd"
+    for g in "${gpus[@]}"; do
+      [[ $g == GPU-* ]] && claimed[$g]=$pid
+      [[ $g =~ ^[0-9]+$ && -n ${idx_uuid[$g]:-} ]] && claimed[${idx_uuid[$g]}]=$pid
+    done
+  done < <(pgrep -x "$pat" 2>/dev/null || true)
+done
+
+# Held cards are busy even when idle. The hold files are named by full UUID.
+declare -A held=()
+if [[ -d $GPU_HOLD_DIR ]]; then
+  for f in "$GPU_HOLD_DIR"/*; do
+    [[ -e $f ]] || continue
+    held[$(basename -- "$f")]=1
+  done
+fi
+
+note=""
+say() { echo "$@"; echo "$@" >>"$log"; }          # stdout + audit file
+err() { echo "$@" >&2; echo "$@" >>"$log"; }      # (the router does not persist
+for u in "${pool[@]}"; do                         #  backend output)
+  if [[ -z ${used[$u]:-} ]]; then
+    note+="$u: not present (nvidia-smi); "
+    continue
+  fi
+  m=${used[$u]}
+  if [[ -n ${held[$u]:-} ]]; then
+    note+="$u: held by msrv (marked busy); "
+    continue
+  fi
+  if ((m < free_mib)) && [[ -z ${claimed[$u]:-} ]]; then
+    gid=${cmd_of[$u]}
+    IFS=$'\x1f' read -r -a argv <<<"${cmd_join[$gid]}"
+    say "gpu-pick: $u free (${m} MiB in use) - launching ${argv[0]}"
+    export CUDA_VISIBLE_DEVICES=$u GPU_PICK_UUID=$u GPU_PICK_MIB=$m
+    exec "${argv[@]}"
+  fi
+  if [[ -n ${claimed[$u]:-} ]]; then
+    note+="$u: ${m} MiB in use, bound by pid ${claimed[$u]}; "
+  else
+    note+="$u: ${m} MiB in use; "
+  fi
+done
+err "gpu-pick: no free GPU (free = under ${free_mib} MiB in use and unbound): ${note}"
+exit 1

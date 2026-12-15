@@ -1,0 +1,15 @@
+[Unit]
+Description=llama-swap model router (msrv proxy) on :__PROXY_PORT__ + tailnet front
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=__USER__
+ExecStart=__BIN_DIR__/msrv proxy start
+ExecStop=__BIN_DIR__/msrv proxy stop
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

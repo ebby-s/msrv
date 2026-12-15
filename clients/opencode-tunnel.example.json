@@ -1,0 +1,370 @@
+{
+  "provider": {
+    "local": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Local (llama-swap, SSH tunnel)",
+      "options": {
+        "baseURL": "http://127.0.0.1:18455/v1",
+        "apiKey": "{file:~/.config/opencode/llama-swap.key}",
+        "timeout": 900000,
+        "headerTimeout": 900000,
+        "chunkTimeout": 900000
+      },
+      "models": {
+        "qwen3.8-27b-nvfp4-v100": {
+          "name": "Qwen3.8-27B NVFP4 v3 · vision · 252K · V100",
+          "settings": {
+            "temperature": 1.0,
+            "topP": 0.95,
+            "presencePenalty": 0.0
+          },
+          "capabilities": {
+            "tools": true,
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "variants": [
+            {
+              "id": "off",
+              "settings": {
+                "reasoningEffort": "none",
+                "temperature": 0.7,
+                "topP": 0.8,
+                "presencePenalty": 1.5
+              }
+            },
+            {
+              "id": "low",
+              "settings": {
+                "reasoningEffort": "low"
+              }
+            },
+            {
+              "id": "medium",
+              "settings": {
+                "reasoningEffort": "medium"
+              }
+            },
+            {
+              "id": "high",
+              "settings": {
+                "reasoningEffort": "high"
+              }
+            }
+          ],
+          "limit": {
+            "context": 252928,
+            "output": 16384
+          },
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cache": {
+              "read": 0,
+              "write": 0
+            }
+          }
+        },
+        "gemma4-26b-a4b-v100": {
+          "name": "Gemma 4 26B-A4B · vision · 8×262K · V100",
+          "settings": {
+            "temperature": 1.0,
+            "topP": 0.95,
+            "presencePenalty": 0.0
+          },
+          "capabilities": {
+            "tools": true,
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "variants": [
+            {
+              "id": "off",
+              "settings": {
+                "reasoningEffort": "none",
+                "temperature": 0.7,
+                "topP": 0.8,
+                "presencePenalty": 1.5
+              }
+            },
+            {
+              "id": "low",
+              "settings": {
+                "reasoningEffort": "low"
+              }
+            },
+            {
+              "id": "medium",
+              "settings": {
+                "reasoningEffort": "medium"
+              }
+            },
+            {
+              "id": "high",
+              "settings": {
+                "reasoningEffort": "high"
+              }
+            }
+          ],
+          "limit": {
+            "context": 262144,
+            "output": 16384
+          },
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cache": {
+              "read": 0,
+              "write": 0
+            }
+          }
+        },
+        "nanbeige4.3-3b-q6-auto1": {
+          "name": "Nanbeige4.3-3B Q6 · DFlash2 Q8 · 256K · V100",
+          "settings": {
+            "temperature": 1.0,
+            "topP": 0.95,
+            "presencePenalty": 0.0
+          },
+          "capabilities": {
+            "tools": true,
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "variants": [
+            {
+              "id": "off",
+              "settings": {
+                "reasoningEffort": "none",
+                "temperature": 0.7,
+                "topP": 0.8,
+                "presencePenalty": 1.5
+              }
+            },
+            {
+              "id": "low",
+              "settings": {
+                "reasoningEffort": "low"
+              }
+            },
+            {
+              "id": "medium",
+              "settings": {
+                "reasoningEffort": "medium"
+              }
+            },
+            {
+              "id": "high",
+              "settings": {
+                "reasoningEffort": "high"
+              }
+            }
+          ],
+          "limit": {
+            "context": 262144,
+            "output": 16384
+          },
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cache": {
+              "read": 0,
+              "write": 0
+            }
+          }
+        },
+        "qwen4-35b-a3b-v100": {
+          "name": "Qwen4-35B-A3B UD-Q4_K_M · vision · 416K · V100",
+          "settings": {
+            "temperature": 1.0,
+            "topP": 0.95,
+            "presencePenalty": 0.0
+          },
+          "capabilities": {
+            "tools": true,
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "variants": [
+            {
+              "id": "off",
+              "settings": {
+                "reasoningEffort": "none",
+                "temperature": 0.7,
+                "topP": 0.8,
+                "presencePenalty": 1.5
+              }
+            },
+            {
+              "id": "low",
+              "settings": {
+                "reasoningEffort": "low"
+              }
+            },
+            {
+              "id": "medium",
+              "settings": {
+                "reasoningEffort": "medium"
+              }
+            },
+            {
+              "id": "high",
+              "settings": {
+                "reasoningEffort": "high"
+              }
+            }
+          ],
+          "limit": {
+            "context": 425984,
+            "output": 16384
+          },
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cache": {
+              "read": 0,
+              "write": 0
+            }
+          }
+        },
+        "qwen4-35b-a3b-uncensored-v100": {
+          "name": "Qwen4-35B-A3B IQ3_XXS Uncensored · vision · 1M · V100",
+          "settings": {
+            "temperature": 1.0,
+            "topP": 0.95,
+            "presencePenalty": 0.0
+          },
+          "capabilities": {
+            "tools": true,
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "variants": [
+            {
+              "id": "off",
+              "settings": {
+                "reasoningEffort": "none",
+                "temperature": 0.7,
+                "topP": 0.8,
+                "presencePenalty": 1.5
+              }
+            },
+            {
+              "id": "low",
+              "settings": {
+                "reasoningEffort": "low"
+              }
+            },
+            {
+              "id": "medium",
+              "settings": {
+                "reasoningEffort": "medium"
+              }
+            },
+            {
+              "id": "high",
+              "settings": {
+                "reasoningEffort": "high"
+              }
+            }
+          ],
+          "limit": {
+            "context": 1048576,
+            "output": 16384
+          },
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cache": {
+              "read": 0,
+              "write": 0
+            }
+          }
+        },
+        "qwen4-35b-a3b-v100pair": {
+          "name": "Qwen4-35B-A3B Q8_0 · vision · 1M · V100 pair",
+          "settings": {
+            "temperature": 1.0,
+            "topP": 0.95,
+            "presencePenalty": 0.0
+          },
+          "capabilities": {
+            "tools": true,
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "variants": [
+            {
+              "id": "off",
+              "settings": {
+                "reasoningEffort": "none",
+                "temperature": 0.7,
+                "topP": 0.8,
+                "presencePenalty": 1.5
+              }
+            },
+            {
+              "id": "low",
+              "settings": {
+                "reasoningEffort": "low"
+              }
+            },
+            {
+              "id": "medium",
+              "settings": {
+                "reasoningEffort": "medium"
+              }
+            },
+            {
+              "id": "high",
+              "settings": {
+                "reasoningEffort": "high"
+              }
+            }
+          ],
+          "limit": {
+            "context": 1048576,
+            "output": 16384
+          },
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cache": {
+              "read": 0,
+              "write": 0
+            }
+          }
+        }
+      }
+    }
+  }
+}

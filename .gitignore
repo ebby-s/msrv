@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# .gitignore for the msrv/llama-swap stack: everything machine-specific or
+# generated stays out of the repo.
+msrv.d/env.conf
+*.token
+*.key
+*.pem
+__pycache__/
+*.pyc
+*.log
+*.pid
+# local backups / half-finished profile edits
+*.bak
+*.bak-*
+*.orig
+*.rej
+*.spillover-wip-*
+# generated llama-swap config lives under ~/.config/llama-swap, never here
+config.yaml
+/llama-swap
